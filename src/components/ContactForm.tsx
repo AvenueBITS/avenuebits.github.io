@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowRight,
@@ -12,19 +12,30 @@ import {
 import { Reveal, SectionHeading, EASE } from "./ui";
 import { cn } from "../utils/cn";
 import {
-  AGILE_FIELDS,
-  AGILE_FORM_META,
-  AGILE_SUBMIT_URL,
   CONSULTATIONS_URL,
+  CRM_FORM_URL,
   PHONE_DISPLAY,
   PHONE_TEL,
   SERVICE_OPTIONS,
-  SMS_CONSENT_TAG,
   SMS_CONSENT_TEXT,
+  TURNSTILE_SITE_KEY,
 } from "../config";
 import { dialPhone } from "../utils/dial";
+import { checkHuman } from "../utils/turnstile";
 
-type Values = Record<keyof typeof AGILE_FIELDS, string>;
+/** Cada campo del formulario, con el nombre que le da el CRM y su largo máximo. */
+const CRM_FIELDS = {
+  firstName: { name: "first_name", max: 100 },
+  lastName: { name: "last_name", max: 100 },
+  email: { name: "email", max: 254 },
+  phone: { name: "phone", max: 40 },
+  company: { name: "company", max: 200 },
+  city: { name: "city", max: 120 },
+  service: { name: "service", max: 200 },
+  details: { name: "message", max: 3000 },
+} as const;
+
+type Values = Record<keyof typeof CRM_FIELDS, string>;
 type Status = "idle" | "sending" | "sent" | "error";
 
 const EMPTY: Values = {
@@ -44,17 +55,13 @@ const ASSURANCES = [
   { icon: CalendarCheck, text: "Diagnóstico de 30 minutos, gratis" },
 ];
 
-/**
- * Enlaza al visitante con su email en las analíticas de Agile (lo mismo que
- * hace el formulario original de Agile). Si el script de Agile no cargó
- * (p. ej. un bloqueador), el envío funciona igual.
- */
-function linkAgileVisitor(email: string) {
-  try {
-    (window as unknown as { _agile?: { set_email?: (e: string) => void } })._agile?.set_email?.(email);
-  } catch {
-    /* sin analíticas no pasa nada */
-  }
+/** Los campos que el CRM pide corregir, con el mensaje para el visitante. */
+function crmErrors(fields: string[]) {
+  const errors: Partial<Record<keyof Values, string>> = {};
+  if (fields.includes("name")) errors.firstName = "Escribe tu nombre";
+  if (fields.includes("email")) errors.email = "Revisa el email";
+  if (fields.includes("phone")) errors.phone = "Revisa el teléfono";
+  return errors;
 }
 
 function validate(v: Values) {
@@ -117,6 +124,9 @@ export default function ContactForm() {
   const [status, setStatus] = useState<Status>("idle");
   const [honeypot, setHoneypot] = useState("");
   const [smsConsent, setSmsConsent] = useState(false);
+  const checkBox = useRef<HTMLDivElement>(null);
+  /** El mismo en cada reintento, para que el CRM no guarde dos veces la solicitud. */
+  const requestId = useRef<string | null>(null);
 
   const set =
     (key: keyof Values) =>
@@ -133,21 +143,35 @@ export default function ContactForm() {
     if (Object.keys(found).length) return;
 
     setStatus("sending");
-    const body = new URLSearchParams({
-      ...AGILE_FORM_META,
-      _agile_document_url: window.location.href,
-    });
-    for (const key of Object.keys(AGILE_FIELDS) as (keyof Values)[]) {
-      body.append(AGILE_FIELDS[key], values[key].trim());
+    requestId.current ??= crypto.randomUUID();
+    const body: Record<string, string | boolean> = {
+      id: requestId.current,
+      page: (window.location.origin + window.location.pathname).slice(0, 300),
+      texts: smsConsent,
+      trap: honeypot,
+    };
+    for (const key of Object.keys(CRM_FIELDS) as (keyof Values)[]) {
+      body[CRM_FIELDS[key].name] = values[key].trim();
     }
-    if (smsConsent) body.append("tags", SMS_CONSENT_TAG);
-    linkAgileVisitor(values.email.trim());
 
     try {
-      const res = await fetch(AGILE_SUBMIT_URL, { method: "POST", body });
-      // Agile responde 200 incluso cuando rechaza el envío: el error va en el texto.
-      const text = await res.text();
-      if (!res.ok || text.includes("Error")) throw new Error(text || String(res.status));
+      body.check = await checkHuman(checkBox.current!, TURNSTILE_SITE_KEY);
+      const res = await fetch(CRM_FORM_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 400) {
+        const answer = (await res.json()) as { fields?: string[] };
+        const wrong = crmErrors(answer.fields ?? []);
+        if (Object.keys(wrong).length) {
+          setErrors(wrong);
+          setStatus("idle");
+          return;
+        }
+      }
+      if (!res.ok) throw new Error(String(res.status));
+      requestId.current = null;
       setStatus("sent");
       setValues(EMPTY);
       setSmsConsent(false);
@@ -158,7 +182,8 @@ export default function ContactForm() {
 
   const props = (key: keyof Values) => ({
     id: `cf-${key}`,
-    name: AGILE_FIELDS[key],
+    name: CRM_FIELDS[key].name,
+    maxLength: key === "service" ? undefined : CRM_FIELDS[key].max,
     value: values[key],
     onChange: set(key),
     "aria-invalid": errors[key] ? true : undefined,
@@ -259,7 +284,7 @@ export default function ContactForm() {
                     <Field id="cf-email" label="Email *" error={errors.email}>
                       <input {...props("email")} type="email" autoComplete="email" inputMode="email" placeholder="Email" />
                     </Field>
-                    <Field id="cf-phone" label="Teléfono">
+                    <Field id="cf-phone" label="Teléfono" error={errors.phone}>
                       <input {...props("phone")} type="tel" autoComplete="tel" inputMode="tel" placeholder="Teléfono" />
                     </Field>
                     <Field id="cf-company" label="Empresa">
@@ -304,8 +329,7 @@ export default function ContactForm() {
                         <input
                           id="cf-sms"
                           type="checkbox"
-                          name="tags"
-                          value={SMS_CONSENT_TAG}
+                          name="texts"
                           checked={smsConsent}
                           onChange={(e) => setSmsConsent(e.target.checked)}
                           aria-describedby="cf-sms-text"
@@ -325,6 +349,9 @@ export default function ContactForm() {
                       onChange={(e) => setHoneypot(e.target.value)}
                       className="absolute -left-[9999px] h-0 w-0 opacity-0"
                     />
+
+                    {/* Turnstile: vacío salvo que Cloudflare pida marcar una casilla. */}
+                    <div ref={checkBox} className="flex justify-center empty:hidden sm:col-span-2" />
 
                     <div className="mt-2 flex flex-col items-center gap-4 sm:col-span-2 sm:flex-row sm:justify-between">
                       <p className="text-center text-xs leading-relaxed text-slate-500 sm:text-left">
